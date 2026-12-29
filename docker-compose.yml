@@ -1,0 +1,28 @@
+services:
+  gateway-1:
+    build: ./gateway
+    environment:
+      INSTANCE_ID: gw-8001
+    ports: ["8001:8000"]
+
+  gateway-2:
+    build: ./gateway
+    environment:
+      INSTANCE_ID: gw-8002
+    ports: ["8002:8000"]
+
+  gateway-3:
+    build: ./gateway
+    environment:
+      INSTANCE_ID: gw-8003
+    ports: ["8003:8000"]
+
+  nginx:
+    image: nginx:alpine
+    ports: ["8000:80"]
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      - gateway-1
+      - gateway-2
+      - gateway-3
