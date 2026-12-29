@@ -2,20 +2,24 @@
 
 A self-hosted, distributed **multi-tenant API rate-limiting & threat telemetry engine** built step-by-step from zero to production: **NGINX → FastAPI (`uvloop` + `orjson`) → Redis 7 (Lua token-bucket) → Apache Kafka (KRaft) → Batch Worker → PostgreSQL 17 (PgBouncer)**, with **k6** load testing, **Prometheus/Grafana** observability, and **Kubernetes (`kind` / `k3s`) HPA** autoscaling.
 
-> **Current Status:** **Phase 1 Complete** — Multi-container FastAPI + NGINX load balancer benchmarked at **13,962 RPS** (`p95 = 12.86 ms`, `0.00%` errors) on a single local workstation.  
+> **Current Status:** **Phase 1 Complete** — Multi-container FastAPI + NGINX load balancer handled **1,000,000 / 1,000,000 HTTP requests** in **67.4s** (**14,832 RPS**, `p95 = 16.94 ms`, **0.00% errors**) on a single local workstation.  
 > **Study Journal:** Every concept, bug, fix, and interview question is documented daily inside [`notes/`](notes/).
 
 ---
 
 ## Benchmarks (k6 Load Tests — Phase 1 Raw `/health` Baseline)
 
-All tests ran locally on **Intel Core i7-12700F (12 cores / 20 threads, 32 GB RAM)** under Docker Desktop (WSL 2) using [`loadtest/raw_bench.js`](loadtest/raw_bench.js) (`35s`, ramping up to `200` concurrent VUs).
+All tests ran locally on **Intel Core i7-12700F (12 cores / 20 threads, 32 GB RAM)** under Docker Desktop (WSL 2) using [`loadtest/raw_bench.js`](loadtest/raw_bench.js) (`35s`, ramping up to `200` VUs) and [`loadtest/one_million.js`](loadtest/one_million.js) (`shared-iterations` for exact `1,000,000` requests).
 
-| Run | Configuration | Total Requests (35s) | RPS (avg) | `avg` Latency | `p(95)` Latency | `max` Spike | Error Rate |
+| Run | Configuration | Total Requests | RPS (avg) | `avg` Latency | `p(95)` Latency | `max` Spike | Error Rate |
 | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **1** | Single FastAPI gateway (`:8001`) | 212,208 | **6,063 /s** | 15.23 ms | 33.68 ms | 102.48 ms | **0.00%** |
-| **2** | 3 gateways + NGINX defaults (`:8000`) | 370,617 | **10,589 /s** | 8.68 ms | 17.98 ms | 470.06 ms | **0.00%** |
-| **3** | **3×4 Uvicorn workers + tuned NGINX** (`:8000`) | **488,659** | **13,962 /s** | **6.56 ms** | **12.86 ms** | **56.47 ms** | **0.00%** |
+| **1** | Single FastAPI gateway (`:8001`, 200 VUs) | 212,208 (35s) | **6,063 /s** | 15.23 ms | 33.68 ms | 102.48 ms | **0.00%** |
+| **2** | 3 gateways + NGINX defaults (`:8000`, 200 VUs) | 370,617 (35s) | **10,589 /s** | 8.68 ms | 17.98 ms | 470.06 ms | **0.00%** |
+| **3** | 3×4 Uvicorn workers + tuned NGINX (`:8000`, 200 VUs) | 488,659 (35s) | **13,962 /s** | 6.56 ms | 12.86 ms | 56.47 ms | **0.00%** |
+| **4** | Thundering Herd stress test (`400` instant VUs, default backlog) | 611,721* (59s) | 10,373 /s | 38.06 ms | 106.20 ms | 988.28 ms | **0.09%** (569 refused at `t=0`) |
+| **5** | **1M-Request Milestone (`200 VUs`, `backlog=4096`)** | **1,000,000 (67.4s)** | **14,832 /s** | **13.40 ms** | **16.94 ms** | **355.80 ms** | **0.00%** |
+
+*\*Run 4 was aborted with `Ctrl+C` at `59.1s` (`635,562 / 1,000,000` attempted; `24,225` interrupted) after diagnosing the `t=0` backlog overflow and 400-VU congestion collapse.*
 
 > **Honest Note:** These numbers measure the raw HTTP + JSON + load-balancer ceiling (`/health`, no DB/Redis/Kafka yet). As each layer (Redis Lua, Kafka producer, async batch worker, PostgreSQL 17) is added in Phases 2–5, this table will grow to show the **exact latency and throughput cost of each component**.
 
@@ -37,6 +41,12 @@ All tests ran locally on **Intel Core i7-12700F (12 cores / 20 threads, 32 GB RA
 <summary><b>Run 3 — Tuned Multi-Core NGINX + 3×4 Uvicorn Workers (13,962 RPS, p95 12.86 ms)</b></summary>
 <br>
 <img src="images/03-tuned-multicore-nginx.png" alt="k6 benchmark - tuned multi-core NGINX and 12 FastAPI workers" width="760">
+</details>
+
+<details open>
+<summary><b>Run 5 — 1,000,000 / 1,000,000 Requests in 67.4s (14,832 RPS, p95 16.94 ms, 0.00% Errors)</b></summary>
+<br>
+<img src="images/04-one-million-requests.png" alt="k6 benchmark - 1 million requests with zero errors" width="760">
 </details>
 
 ---
@@ -74,6 +84,7 @@ flowchart LR
 | Docker build pip error & messy `/` copy | Missing `WORKDIR /app` and double-dash typo `--no--cache-dir` | Added `WORKDIR /app` and fixed `--no-cache-dir` | Clean `/app` layout and successful image build |
 | Sub-linear scaling (`1.75×` vs `3.0×`) | Single-core NGINX default (`worker_processes 1`) + shared CPU contention | Set `worker_processes auto;` and `keepalive 256;` | Boosted RPS from **10,589 → 13,962 /s** |
 | Heavy `max` latency spike (`470.06 ms`) | NGINX & Uvicorn printing access logs for hundreds of thousands of requests | Set `access_log off;` (NGINX) and `--no-access-log` (Uvicorn) | **`max` spike dropped 8.3×** (`470.06 ms → 56.47 ms`) |
+| `569` `connection refused` errors at `t=0s` + RPS drop (`13,962 → 10,373/s`) | **Thundering Herd / TCP listen backlog overflow** when `400` instant VUs opened sockets simultaneously + CPU congestion past saturation | Added `listen 80 backlog=4096;` in NGINX and ran right at the proven `200`-VU sweet spot | **1,000,000 / 1,000,000 succeeded (`0.00%` errors, 14,832 RPS, `p95 = 16.94 ms`)** |
 | `winget` missing when installing `k6` | Windows environment without `winget` / `choco` / `scoop` | Downloaded official `k6 v2.4.0` zip from GitHub Releases and added to user `PATH` | `k6` runs cleanly locally |
 
 ---
@@ -104,6 +115,9 @@ k6 run -e TARGET=http://localhost:8001/health loadtest/raw_bench.js
 
 # 4. Benchmark 3 gateways behind NGINX (scaled)
 k6 run -e TARGET=http://localhost:8000/health loadtest/raw_bench.js
+
+# 5. Fire exactly 1,000,000 requests (200 VUs, shared-iterations)
+k6 run -e TARGET=http://localhost:8000/health loadtest/one_million.js
 ```
 
 *(If `k6` isn't in your current terminal's `PATH`, use `C:\Users\user\k6\k6.exe`.)*
@@ -123,7 +137,8 @@ SentinelEdge/
 │   └── app/
 │       └── main.py                 # GET /health with ORJSONResponse & INSTANCE_ID
 ├── loadtest/
-│   └── raw_bench.js                # Parameterized k6 benchmark script
+│   ├── raw_bench.js                # Parameterized k6 ramp benchmark script
+│   └── one_million.js              # Exact 1,000,000-request shared-iterations test
 ├── images/                         # Benchmark proof screenshots
 └── notes/                          # Daily learning journal, glossary & interview Q&A
     ├── 00-roadmap-and-glossary.md

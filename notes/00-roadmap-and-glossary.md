@@ -59,3 +59,8 @@ A: Shared-host contention (`k6`, WSL 2, NGINX, and all 3 gateways shared the sam
 
 **Q: Why do engineers track `p95`/`p99` instead of just `avg` or `max`?**  
 A: `avg` hides slow outliers (95 fast requests + 5 terrible ones still look "okay"). `max` overreacts to a single OS scheduling blip (like our `470 ms` spike during Run 2). `p95`/`p99` reflect real worst-case user experience reliably.
+
+**Q: Why did doubling concurrency from `200` to `400` VUs make our server *slower* (`13,962` → `10,373 RPS`) and cause `569` refused connections?**  
+A: Two real-world phenomena:
+1. **TCP Listen Backlog Overflow (`t=0s` Thundering Herd):** Launching `400` brand-new TCP connections at the exact same millisecond overflowed the OS/NGINX listen queue, causing `569` immediate `connection refused` errors. Raising `listen 80 backlog=4096;` protects the front door against sudden bursts.
+2. **Queueing & Context-Switching Collapse:** Past the CPU saturation knee, doubling concurrent users doesn't create more CPU cores — requests just queue up and waste cycles context-switching (`avg` jumped `6.56 ms → 38.06 ms`, `p95` jumped `12.86 ms → 106.20 ms`, and throughput *dropped* 26%). Running at the `200`-VU sweet spot cleanly served **1,000,000 / 1,000,000 requests in 67.4s at 14,832 RPS with 0.00% errors**.
